@@ -1,23 +1,20 @@
 {
   "name": "edgetunnel",
   "version": "2.1.0",
-  "description": "Edge Tunnel - Cloudflare Workers/Pages tunnel solution",
+  "description": "Edge Tunnel - Cloudflare Workers tunnel solution (Rust)",
   "type": "module",
-  "main": "src/worker.js",
   "scripts": {
-    "dev": "wrangler dev --local",
+    "dev": "worker-build --release && wrangler dev --local --local-protocol=https",
+    "build": "worker-build --release",
     "deploy": "wrangler deploy",
     "deploy:dry": "wrangler deploy --dry-run",
-    "format": "prettier --write \"src/**/*.{js,ts,json}\" \"*.js\"",
-    "format:check": "prettier --check \"src/**/*.{js,ts,json}\" \"*.js\"",
-    "lint": "eslint src --ext .js",
-    "lint:fix": "eslint src --ext .js --fix",
-    "check": "node --check src/worker.js",
-    "test": "node --test test/*.test.js"
+    "test": "cargo test",
+    "check": "cargo clippy --all-targets 2>/dev/null || cargo check"
   },
   "keywords": [
     "cloudflare",
     "workers",
+    "rust",
     "vless",
     "trojan",
     "shadowsocks",
@@ -25,11 +22,6 @@
   ],
   "license": "GPL-3.0",
   "devDependencies": {
-    "eslint": "^9.12.0",
-    "prettier": "^3.3.3",
     "wrangler": "4"
-  },
-  "engines": {
-    "node": ">=18"
   }
 }

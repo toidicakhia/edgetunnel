@@ -1,6 +1,9 @@
 name = "v20251104"
-main = "src/worker.js"
+main = "build/index.js"
 compatibility_date = "2025-11-04"
+
+[build]
+command = "worker-build --release"
 
 [[kv_namespaces]]
 binding = "KV"

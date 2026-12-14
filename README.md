@@ -1,6 +1,6 @@
-# 🚀 edgetunnel 2.1 — Modular
+# 🚀 edgetunnel 2.1 — Rust
 
-> **Refactored 2026-08-30**: Monolithic `_worker.js` (6,199 lines) split into `src/` ES modules. See [`src/README.md`](src/README.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md). Original preserved as `_worker.legacy.js`; Pages shim remains `_worker.js` → `src/worker.js`. `wrangler.toml` `main` now `src/worker.js`.
+> **Rewritten in Rust (2026-12-14)**: the entire worker is now a single Rust crate built for Cloudflare Workers (`worker` crate + `worker-build`, WASM). Deployment is via Wrangler (see below); the old paste-into-editor JS flow no longer applies. Protocol behaviour, routes, env vars, KV format and subscription output are preserved from the JS implementation, including its observable quirks.
 
 ![Admin Panel](./img.png)
 
@@ -31,88 +31,29 @@
 ---
 
 ## 💡 Quick Deployment
->[!TIP]
-> 📖 **Detailed Tutorial**: [edgetunnel Deployment Guide](https://cmliussss.com/p/edt2/)
 
->[!WARNING]
-> ⚠️ **Error 1101 Issue**: [Video Explanation](https://www.youtube.com/watch?v=r4uVTEJptdE)
+> The Rust worker deploys through Wrangler (`worker-build` compiles the crate to WASM). The old "paste JS into the editor" and Pages `_worker.js` upload flows no longer apply — deploy as a Worker:
 
-### ⚙️ Workers Deployment
+```bash
+# 1. Clone, install toolchain + wrangler
+git clone https://github.com/cmliu/edgetunnel.git && cd edgetunnel
+rustup target add wasm32-unknown-unknown
+cargo install worker-build
+npm install
 
-<details>
-<summary><code><strong>「 Workers Deployment Text Tutorial 」</strong></code></summary>
+# 2. Set secrets/vars (ADMIN is required)
+npx wrangler secret put ADMIN        # or add [vars] in wrangler.toml
 
-1. Deploy CF Worker:
-   - Create a new Worker in the CF Worker console.
-   - Paste the content of [worker.js](https://github.com/cmliu/edgetunnel/blob/main/_worker.js) into the Worker editor.
-   - In the `Settings` tab on the left, select `Variables` > `Add Variable`.
-     Variable name: **ADMIN**, value: your admin password, then click `Save`.
+# 3. Create a KV namespace and put its id in wrangler.toml [[kv_namespaces]] (binding KV)
+npx wrangler kv namespace create KV
 
-2. Bind KV Namespace:
-   - In the `Bindings` tab, select `Add Binding +` > `KV Namespace` > `Add Binding`, then select an existing namespace or create a new one.
-   - Variable name: **KV**, then click `Add Binding`.
+# 4. Deploy
+npm run deploy
+```
 
-3. Bind Custom Domain to Workers:
-   - In the `Triggers` tab of the Workers console, click `Add Custom Domain` below.
-   - Enter your subdomain that has been transferred to CF DNS, e.g.: `vless.google.com`, then click `Add Custom Domain` and wait for the certificate to take effect.
+Then bind a custom domain (Workers **Settings → Domains & Routes**) and visit `https://<your-domain>/admin`.
 
-4. Access Admin Panel:
-   - Visit `https://vless.google.com/admin` and enter the admin password to login.
-
-</details>
-
-### 🛠 Pages Upload Deployment **Best Practice!!!** [Image Tutorial](https://cmliussss.com/p/edt2/)
-
-<details>
-<summary><code><strong>「 Pages Upload File Deployment Text Tutorial 」</strong></code></summary>
-
-1. Deploy CF Pages:
-   - Download [main.zip](https://github.com/cmliu/edgetunnel/archive/refs/heads/main.zip) and give us a Star!!!
-   - In the CF Pages console, select `Upload assets`, name your project and click `Create Project`, then upload [main.zip](https://github.com/cmliu/edgetunnel/archive/refs/heads/main.zip) and click `Deploy`.
-   - After deployment, click `Continue Processing Site`, then select `Settings` > `Environment Variables` > **Production** > `Add Variable`.
-     Variable name: **ADMIN**, value: your admin password, then click `Save`.
-   - Return to the `Deployments` tab, click `Create New Deployment` in the bottom right, re-upload [main.zip](https://github.com/cmliu/edgetunnel/archive/refs/heads/main.zip) and click `Save and Deploy`.
-
-2. Bind KV Namespace:
-   - In the `Settings` tab, select `Bindings` > `+ Add` > `KV Namespace`, then select an existing namespace or create a new one.
-   - Variable name: **KV**, then click `Save` and retry deployment.
-
-3. Bind CNAME Custom Domain to Pages: [Video Tutorial](https://www.youtube.com/watch?v=LeT4jQUh8ok&t=851s)
-   - In the Pages console's `Custom Domains` tab, click `Set up a custom domain`.
-   - Enter your custom subdomain (do not use your root domain), e.g.:
-     If your assigned domain is `fuck.cloudns.biz`, enter `lizi.fuck.cloudns.biz` as the custom domain.
-   - Follow CF's instructions to add the CNAME record `edgetunnel.pages.dev` for subdomain `lizi` at your DNS provider, then click `Activate Domain`.
-
-4. Access Admin Panel:
-   - Visit `https://lizi.fuck.cloudns.biz/admin` and enter the admin password to login.
-
-</details>
-
-### 🛠 Pages + GitHub Deployment
-
-<details>
-<summary><code><strong>「 Pages + GitHub Deployment Text Tutorial 」</strong></code></summary>
-
-1. Deploy CF Pages:
-   - Fork this project on GitHub and give us a Star!!!
-   - In the CF Pages console, select `Connect to Git`, select the `edgetunnel` project and click `Begin Setup`.
-   - On the `Configure Build and Deployment` page below, select `Environment Variables (Advanced)` and `Add Variable`.
-     Variable name: **ADMIN**, value: your admin password, then click `Save and Deploy`.
-
-2. Bind KV Namespace:
-   - In the `Settings` tab, select `Bindings` > `+ Add` > `KV Namespace`, then select an existing namespace or create a new one.
-   - Variable name: **KV**, then click `Save` and retry deployment.
-
-3. Bind CNAME Custom Domain to Pages: [Video Tutorial](https://www.youtube.com/watch?v=LeT4jQUh8ok&t=851s)
-   - In the Pages console's `Custom Domains` tab, click `Set up a custom domain`.
-   - Enter your custom subdomain (do not use your root domain), e.g.:
-     If your assigned domain is `fuck.cloudns.biz`, enter `lizi.fuck.cloudns.biz` as the custom domain.
-   - Follow CF's instructions to add the CNAME record `edgetunnel.pages.dev` for subdomain `lizi` at your DNS provider, then click `Activate Domain`.
-
-4. Access Admin Panel:
-   - Visit `https://lizi.fuck.cloudns.biz/admin` and enter the admin password to login.
-
-</details>
+For local development see [Development](#-development-rust) below.
 
 ---
 
@@ -170,20 +111,32 @@ This tool supports dynamic switching of proxy methods via **PATH**:
 
 ---
 
-## 🛠 Development (Modular Refactor)
+## 🛠 Development (Rust)
 
-> **New in 2026-08-30**: The 6,199-line `_worker.js` has been refactored into `src/` modules. See [`ARCHITECTURE.md`](ARCHITECTURE.md).
+Requires a Rust toolchain with the `wasm32-unknown-unknown` target and [`worker-build`](https://crates.io/crates/worker-build):
 
 ```bash
-npm install
-npm run dev          # wrangler dev --local  (uses src/worker.js)
-npm run check        # node --check on all src files
-npm run lint         # eslint
-npm run format       # prettier
-npm run deploy       # wrangler deploy --dry-run to verify
+rustup target add wasm32-unknown-unknown
+cargo install worker-build
+npm install            # provides wrangler
+
+cargo test             # translated JS test-suite (crypto/protocol/vmess/subscription/transport framing, ...)
+cargo fmt --check      # formatting (optional)
+
+npm run dev            # worker-build --release && wrangler dev --local --local-protocol=https
+npm run deploy:dry     # dry-run bundle validation
+npm run deploy         # wrangler deploy (uses the [build] command in wrangler.toml)
 ```
 
-**Structure**: `src/worker.js` → `router.js` → `handlers/*` → `core/*` → `utils/*` → `constants.js`/`state.js`. Original preserved as `_worker.legacy.js`; `_worker.js` is a 10-line shim for Pages. See `src/README.md` for full layout and import rules.
+**Layout**: pure logic (protocol parsing, crypto, VMess/Shadowsocks AEAD, subscription generation, config building, DoH parsing) lives in top-level modules under `src/` and is unit-tested natively; Workers-only I/O (fetch entry, WebSocket/XHTTP/gRPC handlers, TCP dialing, DNS/subscription network calls) lives in `src/wasm/` behind `cfg(target_arch = "wasm32")`.
+
+**Known divergences from the JS tree**
+
+- The unreachable JS duplicates (`src/proxy/*`, `src/transport/*`, `src/app/*`, `src/features/*`, `src/common/*` — an Xray-layout tree never imported by the worker entry) were not ported.
+- Chain proxies: SOCKS5 and HTTP/HTTPS CONNECT are supported (path/query forms from `proxy/config.js`). HTTPS chain proxies use the Workers runtime TLS (`secureTransport: on`) instead of the JS hand-rolled TLS client (which never verified certificates); TURN/SSTP chain types are parsed but have no dialer (they were unreachable in the JS tree as well).
+- VMess-over-WS speedtest replies are generated from the decrypted first body chunk (the JS fed still-encrypted bytes into the speedtest handler, so it never responded).
+- XHTTP/gRPC VMess body handling mirrors the JS (first-packet-only decryption attempts; later chunks are forwarded raw), including its quirks.
+- The seeded shuffle in proxy-IP resolution and cross-URL ordering in optimal-API fetching use deterministic equivalents (the JS results depend on engine sort internals / completion timing).
 
 ---
 
