@@ -15,8 +15,8 @@ use crate::vmess::{decode_auth_id, get_cmd_key, parse_vmess_request};
 use crate::vmess_stream::{VmessWsDecryptor, VmessWsEncryptor};
 use crate::wasm::dial::{
     close_trojan_proxy, forward_trojan_udp_data, forward_udp, invalidate_generation, ChanSink,
-    ClientSink, DialSocket, GrpcSink, RemoteConn, SsResponseSink, TcpDialer, TrojanUdpContext,
-    VmessResponseSink, WsSink,
+    ClientSink, Connector, DialSocket, GrpcSink, RemoteConn, SsResponseSink, TcpDialer,
+    TrojanUdpContext, VmessResponseSink, WsSink,
 };
 use crate::wasm::grain_async::{RetryFn, UplinkError, UplinkQueue};
 use crate::ws_proto::decode_ws_early_data;
@@ -96,6 +96,7 @@ struct WsHandler {
     is_dns_query: bool,
     enc_param: Option<String>,
     trojan_ctx: Rc<RefCell<TrojanUdpContext>>,
+    connector: Option<Connector>,
     ua: String,
     host_display: String,
     vmess_session: Option<VmessSession>,
@@ -230,7 +231,15 @@ impl WsHandler {
                     c.target_port = parsed.port;
                 }
                 if !first_plain.is_empty() {
-                    forward_udp(&first_plain, sink_enc, None, &self.settings, None).await;
+                    forward_udp(
+                        &first_plain,
+                        sink_enc,
+                        None,
+                        &self.settings,
+                        None,
+                        self.connector.clone(),
+                    )
+                    .await;
                 }
                 return Ok(());
             }
@@ -245,6 +254,7 @@ impl WsHandler {
                 None,
                 false,
                 None,
+                self.connector.clone(),
             );
             match dialer.forward(self.wrapper.clone(), false).await? {
                 _ => Ok(()),
@@ -259,7 +269,15 @@ impl WsHandler {
             if !decrypted.is_empty() {
                 if session.is_udp {
                     let sink = session.sink.clone();
-                    forward_udp(&decrypted, sink, None, &self.settings, None).await;
+                    forward_udp(
+                        &decrypted,
+                        sink,
+                        None,
+                        &self.settings,
+                        None,
+                        self.connector.clone(),
+                    )
+                    .await;
                 } else {
                     self.write_to_remote(&decrypted, true).await?;
                 }
@@ -348,6 +366,7 @@ impl WsHandler {
                     None,
                     false,
                     None,
+                    self.connector.clone(),
                 );
                 dialer.forward(self.wrapper.clone(), false).await?;
                 continue;
@@ -375,6 +394,7 @@ impl WsHandler {
                 None,
                 false,
                 None,
+                self.connector.clone(),
             );
             dialer.forward(self.wrapper.clone(), false).await?;
         }
@@ -389,13 +409,22 @@ impl WsHandler {
                     self.sink.clone(),
                     &self.trojan_ctx,
                     &self.settings,
+                    self.connector.clone(),
                 )
                 .await;
             }
             if self.determine == Some(WsDetermine::Vmess) {
                 return self.handle_vmess_data(&chunk).await;
             }
-            forward_udp(&chunk, self.sink.clone(), None, &self.settings, None).await;
+            forward_udp(
+                &chunk,
+                self.sink.clone(),
+                None,
+                &self.settings,
+                None,
+                self.connector.clone(),
+            )
+            .await;
             return Ok(());
         }
         if self.determine == Some(WsDetermine::Ss) {
@@ -491,6 +520,7 @@ impl WsHandler {
                     self.sink.clone(),
                     &self.trojan_ctx,
                     &self.settings,
+                    self.connector.clone(),
                 )
                 .await;
             }
@@ -505,6 +535,7 @@ impl WsHandler {
                 None,
                 true,
                 Some(chunk.clone()),
+                self.connector.clone(),
             );
             dialer.forward(self.wrapper.clone(), false).await?;
             Ok(())
@@ -532,6 +563,7 @@ impl WsHandler {
                     Some(resp_header),
                     &self.settings,
                     None,
+                    self.connector.clone(),
                 )
                 .await;
                 return Ok(());
@@ -547,6 +579,7 @@ impl WsHandler {
                 Some(resp_header),
                 false,
                 None,
+                self.connector.clone(),
             );
             dialer.forward(self.wrapper.clone(), false).await?;
             Ok(())
@@ -595,6 +628,7 @@ pub async fn handle_ws_request(
     proxy_ctx: ProxyContext,
     settings: Settings,
 ) -> Result<Response, String> {
+    let connector = Connector::from_request(req);
     let early_header = req
         .headers()
         .get("sec-websocket-protocol")
@@ -687,6 +721,7 @@ pub async fn handle_ws_request(
             is_dns_query: false,
             enc_param,
             trojan_ctx: trojan_ctx.clone(),
+            connector: connector.clone(),
             ua: ua_string,
             host_display,
             vmess_session: None,
@@ -799,6 +834,7 @@ pub async fn handle_xhttp_request(
     settings: Settings,
     url: Url,
 ) -> Result<Response, String> {
+    let connector = Connector::from_request(req);
     let mut stream = match req.stream() {
         Ok(s) => s,
         Err(_) => return Ok(text_response("Bad Request", 400)),
@@ -875,7 +911,15 @@ pub async fn handle_xhttp_request(
     }
 
     if first_packet.is_udp {
-        return handle_xhttp_udp(first_packet, stream, proxy_ctx, settings, resp_headers).await;
+        return handle_xhttp_udp(
+            first_packet,
+            stream,
+            proxy_ctx,
+            settings,
+            resp_headers,
+            connector.clone(),
+        )
+        .await;
     }
 
     // VMess first-body treatment (xhttp.js:137-179)
@@ -913,6 +957,7 @@ pub async fn handle_xhttp_request(
         resp_header_for_dialer,
         first_packet.protocol == XhttpProtocol::Trojan,
         Some(first_packet.raw_data.clone()),
+        connector.clone(),
     );
     let socket = match dialer.forward(wrapper.clone(), true).await {
         Ok(crate::wasm::dial::ForwardOutcome::Socket(s)) => s,
@@ -1063,6 +1108,7 @@ async fn handle_xhttp_udp(
     proxy_ctx: ProxyContext,
     settings: Settings,
     resp_headers: Vec<(String, String)>,
+    connector: Option<Connector>,
 ) -> Result<Response, String> {
     let (chan, rx) = ChanSink::new();
     let sink: Rc<dyn ClientSink> = chan.clone();
@@ -1083,16 +1129,28 @@ async fn handle_xhttp_udp(
             if protocol == XhttpProtocol::Trojan {
                 let has_proxy = trojan_ctx.borrow().proxy_address.is_some();
                 if has_proxy {
-                    forward_trojan_udp_data(&raw_first, sink.clone(), &trojan_ctx, &settings_c)
-                        .await?;
+                    forward_trojan_udp_data(
+                        &raw_first,
+                        sink.clone(),
+                        &trojan_ctx,
+                        &settings_c,
+                        connector.clone(),
+                    )
+                    .await?;
                 }
             }
             let trojan_with_proxy =
                 protocol == XhttpProtocol::Trojan && trojan_ctx.borrow().proxy_address.is_some();
             if !trojan_with_proxy && !raw_first.is_empty() {
                 if protocol == XhttpProtocol::Trojan {
-                    forward_trojan_udp_data(&raw_first, sink.clone(), &trojan_ctx, &settings_c)
-                        .await?;
+                    forward_trojan_udp_data(
+                        &raw_first,
+                        sink.clone(),
+                        &trojan_ctx,
+                        &settings_c,
+                        connector.clone(),
+                    )
+                    .await?;
                 } else {
                     forward_udp(
                         &raw_first,
@@ -1100,6 +1158,7 @@ async fn handle_xhttp_udp(
                         udp_resp_header.take(),
                         &settings_c,
                         None,
+                        connector.clone(),
                     )
                     .await;
                 }
@@ -1112,8 +1171,14 @@ async fn handle_xhttp_udp(
                             continue;
                         }
                         if protocol == XhttpProtocol::Trojan {
-                            forward_trojan_udp_data(&value, sink.clone(), &trojan_ctx, &settings_c)
-                                .await?;
+                            forward_trojan_udp_data(
+                                &value,
+                                sink.clone(),
+                                &trojan_ctx,
+                                &settings_c,
+                                connector.clone(),
+                            )
+                            .await?;
                         } else {
                             forward_udp(
                                 &value,
@@ -1121,6 +1186,7 @@ async fn handle_xhttp_udp(
                                 udp_resp_header.take(),
                                 &settings_c,
                                 None,
+                                connector.clone(),
                             )
                             .await;
                         }
@@ -1165,6 +1231,7 @@ pub async fn handle_grpc_request(
     proxy_ctx: ProxyContext,
     settings: Settings,
 ) -> Result<Response, String> {
+    let connector = Connector::from_request(req);
     let mut stream = match req.stream() {
         Ok(s) => s,
         Err(_) => return Ok(text_response("Bad Request", 400)),
@@ -1219,10 +1286,19 @@ pub async fn handle_grpc_request(
                                 sink_dyn.clone(),
                                 &trojan_ctx,
                                 &settings,
+                                connector.clone(),
                             )
                             .await?;
                         } else {
-                            forward_udp(&payload, sink_dyn.clone(), None, &settings, None).await;
+                            forward_udp(
+                                &payload,
+                                sink_dyn.clone(),
+                                None,
+                                &settings,
+                                None,
+                                connector.clone(),
+                            )
+                            .await;
                         }
                         continue;
                     }
@@ -1289,6 +1365,7 @@ pub async fn handle_grpc_request(
                                     None,
                                     &settings,
                                     None,
+                                    connector.clone(),
                                 )
                                 .await;
                             }
@@ -1310,6 +1387,7 @@ pub async fn handle_grpc_request(
                                 None,
                                 false,
                                 None,
+                                connector.clone(),
                             );
                             dialer.forward(wrapper.clone(), false).await?;
                         }
@@ -1340,6 +1418,7 @@ pub async fn handle_grpc_request(
                                     sink_dyn.clone(),
                                     &trojan_ctx,
                                     &settings,
+                                    connector.clone(),
                                 )
                                 .await?;
                             } else if !parsed.raw_client_data.is_empty() {
@@ -1348,6 +1427,7 @@ pub async fn handle_grpc_request(
                                     sink_dyn.clone(),
                                     &trojan_ctx,
                                     &settings,
+                                    connector.clone(),
                                 )
                                 .await?;
                             }
@@ -1363,6 +1443,7 @@ pub async fn handle_grpc_request(
                                 None,
                                 true,
                                 Some(payload.clone()),
+                                connector.clone(),
                             );
                             dialer.forward(wrapper.clone(), false).await?;
                         }
@@ -1398,6 +1479,7 @@ pub async fn handle_grpc_request(
                             None,
                             &settings,
                             None,
+                            connector.clone(),
                         )
                         .await;
                     } else {
@@ -1412,6 +1494,7 @@ pub async fn handle_grpc_request(
                             None,
                             false,
                             None,
+                            connector.clone(),
                         );
                         dialer.forward(wrapper.clone(), false).await?;
                     }

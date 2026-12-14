@@ -112,15 +112,37 @@ fn js_number(s: &str) -> Option<f64> {
     t.parse::<f64>().ok()
 }
 
-fn cf_fields(req: &Request) -> (Option<String>, Option<String>, Option<String>) {
-    match req.cf() {
-        Some(cf) => (
-            cf.country(),
-            cf.asn().map(|a| a.to_string()),
-            cf.as_organization(),
-        ),
-        None => (None, None, None),
+/// Safe cf property access. The worker crate's `Cf` getters unwrap JS
+/// values and panic when a property is absent/mistyped in production
+/// (miniflare always provides them), so read via Reflect instead.
+fn cf_prop(req: &Request, key: &str) -> Option<wasm_bindgen::JsValue> {
+    let cf_val =
+        js_sys::Reflect::get(req.inner().as_ref(), &wasm_bindgen::JsValue::from_str("cf")).ok()?;
+    if cf_val.is_undefined() || cf_val.is_null() {
+        return None;
     }
+    let v = js_sys::Reflect::get(&cf_val, &wasm_bindgen::JsValue::from_str(key)).ok()?;
+    if v.is_undefined() || v.is_null() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+fn cf_str(req: &Request, key: &str) -> Option<String> {
+    cf_prop(req, key).and_then(|v| v.as_string())
+}
+
+fn cf_u32(req: &Request, key: &str) -> Option<u32> {
+    cf_prop(req, key).and_then(|v| v.as_f64()).map(|f| f as u32)
+}
+
+fn cf_fields(req: &Request) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        cf_str(req, "country"),
+        cf_u32(req, "asn").map(|a| a.to_string()),
+        cf_str(req, "asOrganization"),
+    )
 }
 
 fn build_settings(env: &Env, req: &Request) -> Settings {
@@ -221,34 +243,25 @@ fn version_check(request_uuid: &str, user_id: &str) -> bool {
 }
 
 fn cf_request_json(req: &Request) -> Value {
-    let Some(cf) = req.cf() else {
-        return json!({});
-    };
     let mut m = serde_json::Map::new();
-    fn put_str(m: &mut serde_json::Map<String, Value>, k: &str, v: String) {
-        if !v.is_empty() {
-            m.insert(k.to_string(), Value::String(v));
+    let mut put_str = |m: &mut serde_json::Map<String, Value>, k: &str, v: Option<String>| {
+        if let Some(s) = v {
+            if !s.is_empty() {
+                m.insert(k.to_string(), Value::String(s));
+            }
         }
-    }
-    put_str(&mut m, "colo", cf.colo());
-    if let Some(asn) = cf.asn() {
+    };
+    put_str(&mut m, "colo", cf_str(req, "colo"));
+    if let Some(asn) = cf_u32(req, "asn") {
         m.insert("asn".into(), json!(asn));
     }
-    if let Some(v) = cf.country() {
-        m.insert("country".into(), Value::String(v));
-    }
-    if let Some(v) = cf.city() {
-        m.insert("city".into(), Value::String(v));
-    }
-    if let Some(v) = cf.continent() {
-        m.insert("continent".into(), Value::String(v));
-    }
-    if let Some(v) = cf.as_organization() {
-        m.insert("asOrganization".into(), Value::String(v));
-    }
-    put_str(&mut m, "httpProtocol", cf.http_protocol());
-    put_str(&mut m, "tlsVersion", cf.tls_version());
-    put_str(&mut m, "tlsCipher", cf.tls_cipher());
+    put_str(&mut m, "country", cf_str(req, "country"));
+    put_str(&mut m, "city", cf_str(req, "city"));
+    put_str(&mut m, "continent", cf_str(req, "continent"));
+    put_str(&mut m, "asOrganization", cf_str(req, "asOrganization"));
+    put_str(&mut m, "httpProtocol", cf_str(req, "httpProtocol"));
+    put_str(&mut m, "tlsVersion", cf_str(req, "tlsVersion"));
+    put_str(&mut m, "tlsCipher", cf_str(req, "tlsCipher"));
     Value::Object(m)
 }
 
@@ -328,9 +341,7 @@ async fn handle_fetch(req: &mut Request, env: &Env) -> Result<Response, String> 
 
     let settings = build_settings(env, req);
 
-    let colo = req
-        .cf()
-        .map(|c| c.colo())
+    let colo = cf_str(req, "colo")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "sjc".to_string());
     // JS template: `${colo}.${dict0}.${dict1}SsSs.nEt`.toLowerCase()
@@ -726,9 +737,7 @@ async fn handle_fetch(req: &mut Request, env: &Env) -> Result<Response, String> 
                         Err(e) => return Err(e),
                     }
                 }
-                let asn_header = req
-                    .cf()
-                    .and_then(|c| c.asn())
+                let asn_header = cf_u32(req, "asn")
                     .map(|a| a.to_string())
                     .unwrap_or_else(|| "0".into());
                 let mut resp =

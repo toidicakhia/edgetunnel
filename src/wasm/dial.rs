@@ -364,7 +364,97 @@ impl DialSocket {
     }
 }
 
-pub fn dial_plain_socket(hostname: &str, port: u16, secure: bool) -> Result<Socket, String> {
+/// TCP connector backed by `request.fetcher.connect()` — the same
+/// mechanism the JS worker uses. Global `connect()` from
+/// `cloudflare:sockets` is restricted in production (port/hostname
+/// filtering, e.g. plain-HTTP dials to CF-proxied hosts land on HTTPS
+/// ports), while the request fetcher bypasses those restrictions.
+#[derive(Clone)]
+pub struct Connector {
+    fetcher: wasm_bindgen::JsValue,
+}
+
+impl Connector {
+    pub fn from_request(req: &worker::Request) -> Option<Self> {
+        let f = js_sys::Reflect::get(
+            req.inner().as_ref(),
+            &wasm_bindgen::JsValue::from_str("fetcher"),
+        )
+        .ok()?;
+        if f.is_undefined() || f.is_null() {
+            return None;
+        }
+        let c = js_sys::Reflect::get(&f, &wasm_bindgen::JsValue::from_str("connect")).ok()?;
+        if !c.is_function() {
+            return None;
+        }
+        Some(Connector { fetcher: f })
+    }
+
+    pub fn connect_socket(
+        &self,
+        hostname: &str,
+        port: u16,
+        secure: bool,
+    ) -> Result<Socket, String> {
+        use wasm_bindgen::JsCast as _;
+        let addr = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &addr,
+            &wasm_bindgen::JsValue::from_str("hostname"),
+            &wasm_bindgen::JsValue::from_str(hostname),
+        );
+        let _ = js_sys::Reflect::set(
+            &addr,
+            &wasm_bindgen::JsValue::from_str("port"),
+            &wasm_bindgen::JsValue::from(port),
+        );
+        let opts = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &opts,
+            &wasm_bindgen::JsValue::from_str("secureTransport"),
+            &wasm_bindgen::JsValue::from_str(if secure { "on" } else { "off" }),
+        );
+        let _ = js_sys::Reflect::set(
+            &opts,
+            &wasm_bindgen::JsValue::from_str("allowHalfOpen"),
+            &wasm_bindgen::JsValue::from_bool(false),
+        );
+        let connect_fn =
+            js_sys::Reflect::get(&self.fetcher, &wasm_bindgen::JsValue::from_str("connect"))
+                .map_err(|_| "fetcher.connect missing".to_string())?;
+        let connect_fn: js_sys::Function = match wasm_bindgen::JsCast::dyn_into(connect_fn) {
+            Ok(f) => f,
+            Err(_) => return Err("fetcher.connect not a function".to_string()),
+        };
+        let args = js_sys::Array::new();
+        args.push(&addr);
+        args.push(&opts);
+        let ret = connect_fn
+            .apply(&self.fetcher, &args)
+            .map_err(|e| format!("fetcher.connect failed: {:?}", e))?;
+        // fetcher.connect() returns a workerd TCP socket object that is not
+        // necessarily an instance of the `cloudflare:sockets` Socket class,
+        // so dyn_into's instanceof check can fail; the object still carries
+        // readable/writable/opened/closed/close, which is all we call.
+        let sys_socket: worker_sys::Socket = wasm_bindgen::JsCast::unchecked_into(ret);
+        use worker::FromSocket as _;
+        Socket::from_raw(sys_socket).map_err(|e| {
+            let boxed: Box<dyn std::error::Error> = e.into();
+            format!("socket convert: {}", boxed)
+        })
+    }
+}
+
+pub fn dial_plain_socket(
+    connector: Option<&Connector>,
+    hostname: &str,
+    port: u16,
+    secure: bool,
+) -> Result<Socket, String> {
+    if let Some(c) = connector {
+        return c.connect_socket(hostname, port, secure);
+    }
     let mut opts = SocketOptions::default();
     if secure {
         opts.secure_transport = SecureTransport::On;
@@ -504,6 +594,7 @@ pub struct TcpDialer {
     proxy_array_index: Rc<Cell<usize>>,
     sink: Rc<dyn ClientSink>,
     resp_header_once: RefCell<Option<Vec<u8>>>,
+    connector: Option<Connector>,
 }
 
 impl TcpDialer {
@@ -519,6 +610,7 @@ impl TcpDialer {
         resp_header: Option<Vec<u8>>,
         allow_trojan_proxy: bool,
         trojan_first_packet: Option<Vec<u8>>,
+        connector: Option<Connector>,
     ) -> Rc<Self> {
         let trojan_target = proxy_ctx.trojan_proxy_address.clone();
         let use_trojan_proxy = allow_trojan_proxy && trojan_target.is_some();
@@ -544,6 +636,7 @@ impl TcpDialer {
             proxy_array_index: Rc::new(Cell::new(0)),
             sink,
             resp_header_once: RefCell::new(resp_header),
+            connector,
         })
     }
 
@@ -681,7 +774,8 @@ impl TcpDialer {
         let password = params.password.clone().filter(|s| !s.is_empty());
         match typ.as_str() {
             "socks5" => {
-                let socket = dial_plain_socket(&proxy_host, proxy_port, false)?;
+                let socket =
+                    dial_plain_socket(self.connector.as_ref(), &proxy_host, proxy_port, false)?;
                 socks5_connect(
                     socket,
                     &self.host,
@@ -693,7 +787,8 @@ impl TcpDialer {
                 .await
             }
             "http" => {
-                let socket = dial_plain_socket(&proxy_host, proxy_port, false)?;
+                let socket =
+                    dial_plain_socket(self.connector.as_ref(), &proxy_host, proxy_port, false)?;
                 http_connect(
                     socket,
                     &self.host,
@@ -706,7 +801,8 @@ impl TcpDialer {
                 .await
             }
             "https" => {
-                let socket = dial_plain_socket(&proxy_host, proxy_port, true)?;
+                let socket =
+                    dial_plain_socket(self.connector.as_ref(), &proxy_host, proxy_port, true)?;
                 wait_socket_opened(&socket, Some(10000)).await?;
                 http_connect(
                     socket,
@@ -742,7 +838,7 @@ impl TcpDialer {
                 candidates.push((address.to_string(), port));
             }
         }
-        let (mut socket, _idx) = open_candidates(candidates).await?;
+        let (mut socket, _idx) = open_candidates(candidates, self.connector.clone()).await?;
         if let Some(d) = data {
             if !d.is_empty() {
                 use tokio::io::AsyncWriteExt as _;
@@ -827,7 +923,7 @@ impl TcpDialer {
                     }
                 }
                 if !candidates.is_empty() {
-                    match open_candidates(candidates).await {
+                    match open_candidates(candidates, self.connector.clone()).await {
                         Ok((mut socket, winner)) => {
                             if let Some(d) = data {
                                 if !d.is_empty() {
@@ -877,7 +973,8 @@ impl TcpDialer {
             } else {
                 (self.trojan_handshake.clone().unwrap_or_default(), false)
             };
-            let socket = connect_trojan_proxy(&first_data, &target).await?;
+            let socket =
+                connect_trojan_proxy(&first_data, &target, self.connector.as_ref()).await?;
             Ok(DialSocket::Plain(socket))
         } else {
             let send_first =
@@ -1173,19 +1270,23 @@ pub fn spawn_simple_pump(
     });
 }
 
-async fn open_candidates(candidates: Vec<(String, u16)>) -> Result<(Socket, usize), String> {
+async fn open_candidates(
+    candidates: Vec<(String, u16)>,
+    connector: Option<Connector>,
+) -> Result<(Socket, usize), String> {
     use futures::stream::{FuturesUnordered, StreamExt as _};
     if candidates.len() == 1 {
         let (h, p) = candidates.into_iter().next().unwrap();
-        let socket = dial_plain_socket(&h, p, false)?;
+        let socket = dial_plain_socket(connector.as_ref(), &h, p, false)?;
         wait_socket_opened(&socket, Some(1000)).await?;
         return Ok((socket, 0));
     }
     let mut attempts: FuturesUnordered<BoxFuture<Result<(usize, Socket), String>>> =
         FuturesUnordered::new();
     for (idx, (h, p)) in candidates.into_iter().enumerate() {
+        let connector = connector.clone();
         attempts.push(Box::pin(async move {
-            let socket = dial_plain_socket(&h, p, false)?;
+            let socket = dial_plain_socket(connector.as_ref(), &h, p, false)?;
             wait_socket_opened(&socket, Some(1000)).await?;
             Ok((idx, socket))
         }));
@@ -1220,9 +1321,10 @@ async fn open_candidates(candidates: Vec<(String, u16)>) -> Result<(Socket, usiz
 pub async fn connect_trojan_proxy(
     first_packet: &[u8],
     target: &(String, u16),
+    connector: Option<&Connector>,
 ) -> Result<Socket, String> {
     let host = crate::network::strip_ipv6_brackets(&target.0);
-    let mut socket = dial_plain_socket(&host, target.1, false)?;
+    let mut socket = dial_plain_socket(connector, &host, target.1, false)?;
     wait_socket_opened(&socket, None).await?;
     if !first_packet.is_empty() {
         use tokio::io::AsyncWriteExt as _;
@@ -1416,9 +1518,18 @@ pub async fn forward_udp(
     resp_header: Option<Vec<u8>>,
     settings: &Settings,
     response_wrapper: Option<DnsResponseWrapper>,
+    connector: Option<Connector>,
 ) {
     // errors swallowed inside (JS logs and swallows)
-    if let Err(e) = forward_udp_inner(chunk, sink.clone(), resp_header, response_wrapper).await {
+    if let Err(e) = forward_udp_inner(
+        chunk,
+        sink.clone(),
+        resp_header,
+        response_wrapper,
+        connector,
+    )
+    .await
+    {
         settings.log(&format!("[UDPforward] DNS forwardFailed: {}", e));
     }
     let _ = settings;
@@ -1429,9 +1540,10 @@ async fn forward_udp_inner(
     sink: Rc<dyn ClientSink>,
     mut resp_header: Option<Vec<u8>>,
     response_wrapper: Option<DnsResponseWrapper>,
+    connector: Option<Connector>,
 ) -> Result<(), String> {
     let framed = frame_dns_over_tcp(chunk);
-    let mut socket = dial_plain_socket("8.8.4.4", 53, false)?;
+    let mut socket = dial_plain_socket(connector.as_ref(), "8.8.4.4", 53, false)?;
     socket.write_all(&framed).await.map_err(|e| e.to_string())?;
     let (mut reader, _writer) = tokio::io::split(socket);
     let mut buf = vec![0u8; 64 * 1024];
@@ -1515,6 +1627,7 @@ pub async fn forward_trojan_udp_data(
     sink: Rc<dyn ClientSink>,
     ctx: &Rc<RefCell<TrojanUdpContext>>,
     settings: &Settings,
+    connector: Option<Connector>,
 ) -> Result<(), String> {
     let has_proxy = ctx.borrow().proxy_address.is_some();
     if has_proxy {
@@ -1522,7 +1635,7 @@ pub async fn forward_trojan_udp_data(
         let needs_connect = ctx.borrow().proxy_writer.is_none();
         if needs_connect {
             let target = ctx.borrow().proxy_address.clone().unwrap();
-            let socket = connect_trojan_proxy(chunk, &target).await?;
+            let socket = connect_trojan_proxy(chunk, &target, connector.as_ref()).await?;
             let (reader, writer) = DialSocket::Plain(socket).into_parts();
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
             let sender =
@@ -1573,7 +1686,15 @@ pub async fn forward_trojan_udp_data(
             }
             frames
         });
-        forward_udp(&query, sink.clone(), None, settings, Some(wrapper)).await;
+        forward_udp(
+            &query,
+            sink.clone(),
+            None,
+            settings,
+            Some(wrapper),
+            connector.clone(),
+        )
+        .await;
     }
     // silence unused warnings for helpers used by callers
     let _ = parse_trojan_proxy_address;
